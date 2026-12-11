@@ -27,7 +27,7 @@ export default function ProtocolAnalytics() {
         </svg>
         <div style={{display:"flex",justifyContent:"space-between",gap:12,fontSize:12,opacity:.8}}><span>{points[0]?.date}</span><span>{points[points.length-1]?.date}</span></div>
         <div style={{display:"flex",gap:20,flexWrap:"wrap",marginTop:12,fontSize:13}}><span style={{color:"#9876ff"}}>● Total Users (cumulative)</span><span style={{color:"#37c9a4"}}>● Daily Active Users (transactions)</span></div>
-        <p style={{fontSize:12,opacity:.7,marginTop:10}}>UTC days · On-chain events since block 266707 · Indexed through block {data.indexedBlock}. Daily Active Users means wallets that transacted that day; Active Positions means wallets with a current open position.</p>
+        <p style={{fontSize:12,opacity:.7,marginTop:10}}>UTC days · On-chain events since block 94571 · Indexed through finalized block {data.indexedBlock}. Daily Active Users means wallets that transacted that day; Active Positions means wallets with a current open position.</p>
       </>}
     </div>
   </section>;

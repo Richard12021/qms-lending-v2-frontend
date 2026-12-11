@@ -16,7 +16,7 @@ import { useEffect, useRef, useState } from "react";
 import LendingDocs from "./components/LendingDocs";
 
 
-import { BrowserProvider, Contract, Interface, parseUnits } from "ethers";
+import { BrowserProvider, Contract, Interface, JsonRpcProvider, parseUnits } from "ethers";
 
 
 import {
@@ -45,7 +45,37 @@ import {
   Activity,
 } from "lucide-react";
 import "./App.css";
+import { checkQMSNonce, getFriendlyTransactionError } from "./utils/qmsNonce";
 
+
+// Read finality independently of the injected wallet RPC.
+async function waitForQMSFinality(hash: string, onConfirmed: () => void) {
+  const url = import.meta.env.DEV
+    ? "https://rpc.testnet.qms.finance"
+    : new URL("/api/rpc", window.location.origin).href;
+  const rpc = new JsonRpcProvider(url, 19480);
+  try {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      try {
+        const receipt = await rpc.getTransactionReceipt(hash);
+        if (receipt) {
+          onConfirmed();
+          const finalized = await rpc.getBlock("finalized");
+          if (finalized && finalized.number >= receipt.blockNumber) {
+            const canonical = await rpc.getBlock(receipt.blockNumber);
+            if (canonical?.hash === receipt.blockHash) return receipt;
+          }
+        }
+      } catch (error) {
+        console.warn("Finality check will retry:", error);
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, 5000));
+    }
+    return null;
+  } finally {
+    rpc.destroy();
+  }
+}
 
 const ERC20_ABI = [
   "function balanceOf(address owner) view returns (uint256)",
@@ -928,6 +958,38 @@ const [transactionHash, setTransactionHash] =
 
 const depositInProgressRef = useRef(false);
 
+// Check immediately before each signature, including after approval finality.
+const guardNonce = async (wallet: Parameters<typeof checkQMSNonce>[0], account: string, operation: string) => {
+  const result = await checkQMSNonce(wallet, account);
+  if (result.hasPendingTransactions) {
+    throw new Error("QMS_NONCE_PENDING");
+  }
+  if (result.mismatch) {
+    const proceed = window.confirm(
+      `Wallet Nonce Mismatch — ${operation}\n\nWallet pending nonce: ${result.walletNonce}\nRecommended nonce: ${result.recommendedNonce}\n\nOKX may use outdated Testnet 1 data. In the wallet confirmation window, verify the nonce and manually enter the current recommended value if necessary. Cancel if you cannot edit it or if the recommendation has changed.\n\nContinue to wallet?`
+    );
+    if (!proceed) throw new Error("QMS_NONCE_CANCELLED");
+  }
+  const fresh = await checkQMSNonce(wallet, account);
+  if (fresh.hasPendingTransactions || fresh.recommendedNonce !== result.recommendedNonce || fresh.walletNonce !== result.walletNonce) {
+    throw new Error("QMS_NONCE_CHANGED");
+  }
+  const accounts = await wallet.request({ method: "eth_accounts" });
+  if (!Array.isArray(accounts) || typeof accounts[0] !== "string" || accounts[0].toLowerCase() !== account.toLowerCase()) {
+    throw new Error("Wallet account changed. Reconnect and try again.");
+  }
+};
+
+const friendlyError = (error: unknown) => {
+  const message = error instanceof Error ? error.message : "";
+  if (message === "QMS_NONCE_PENDING") return "A pending transaction exists on QMS. Wait for it to settle before continuing.";
+  if (message === "QMS_NONCE_CANCELLED") return "Transaction cancelled before signing.";
+  if (message === "QMS_NONCE_CHANGED") return "Nonce changed during verification. Check your wallet history before continuing.";
+  // Preserve short, locally generated validation messages.
+  if (error instanceof Error && !('code' in error) && message.length > 0 && message.length < 180 && !/[{}]/.test(message)) return message;
+  return getFriendlyTransactionError(error);
+};
+
 
 useEffect(() => {
   setTransactionStatus("idle");
@@ -939,7 +1001,7 @@ useEffect(() => {
 const getPendingDepositHash = (walletAddress: string): string | null => {
   try {
     const storageKey =
-      `qms_pending_deposit_19480_${walletAddress.toLowerCase()}`;
+      `qms_pending_deposit_19480_${QMS_LENDING_POOL_ADDRESS.toLowerCase()}_${walletAddress.toLowerCase()}`;
 
     const savedHash = localStorage.getItem(storageKey);
 
@@ -1019,6 +1081,7 @@ const verifyPendingDeposit = async () => {
 
     if (result === "success") {
       setTransactionStatus("success");
+      setAmount("");
       setTransactionError(null);
       setTransactionHash(savedHash);
 
@@ -1067,7 +1130,7 @@ try {
 
       try {
         const storageKey =
-          `qms_pending_deposit_19480_${address.toLowerCase()}`;
+          `qms_pending_deposit_19480_${QMS_LENDING_POOL_ADDRESS.toLowerCase()}_${address.toLowerCase()}`;
 
         if (localStorage.getItem(storageKey) === savedHash) {
           localStorage.removeItem(storageKey);
@@ -1096,7 +1159,7 @@ try {
 
       try {
         const storageKey =
-          `qms_pending_deposit_19480_${address.toLowerCase()}`;
+          `qms_pending_deposit_19480_${QMS_LENDING_POOL_ADDRESS.toLowerCase()}_${address.toLowerCase()}`;
 
         if (localStorage.getItem(storageKey) === savedHash) {
           localStorage.removeItem(storageKey);
@@ -1274,6 +1337,10 @@ console.log("Verified collateral amount:", collateralAmount.toString());
     return "pending";
   }
 
+  const finalized = await provider.getBlock("finalized");
+  if (!finalized || finalized.number < receipt.blockNumber) return "pending";
+  const canonical = await provider.getBlock(receipt.blockNumber);
+  if (canonical?.hash !== receipt.blockHash) return "pending";
   return receipt.status === 1 ? "success" : "failed";
 };
 
@@ -1504,6 +1571,7 @@ if (needsApproval) {
 
   console.log("Requesting ERC-20 approval...");
 
+  await guardNonce(okxProvider, signerAddress, "Approve collateral");
   const approveTx = await tokenContractWithSigner.approve(
     QMS_LENDING_POOL_ADDRESS,
     amountInWei
@@ -1511,7 +1579,17 @@ if (needsApproval) {
 
   console.log("Approval transaction:", approveTx.hash);
 
-  const approveReceipt = await approveTx.wait();
+  setTransactionHash(approveTx.hash);
+        setTransactionStatus("pending_confirmation");
+        setTransactionError("Approval submitted. Waiting for QMS finality.");
+        const approveReceipt = await waitForQMSFinality(approveTx.hash, () => {
+          setTransactionError("Approval included in a block. Awaiting finality.");
+        });
+        if (!approveReceipt) {
+          setTransactionError("Approval finality not verified. Check Explorer before continuing.");
+          return;
+        }
+        setTransactionError(null);
 
   if (!approveReceipt || approveReceipt.status !== 1) {
     throw new Error("ERC-20 approval transaction failed.");
@@ -1559,6 +1637,7 @@ setTransactionStatus("depositing");
 
 console.log("Preparing Deposit Collateral transaction...");
 
+await guardNonce(okxProvider, signerAddress, "Deposit Collateral");
 const depositTx = await lendingPoolWithSigner.depositCollateral(
   tokenAddress,
   amountInWei
@@ -1569,7 +1648,7 @@ setTransactionHash(depositTx.hash);
 
 try {
   localStorage.setItem(
-    `qms_pending_deposit_19480_${signerAddress.toLowerCase()}`,
+    `qms_pending_deposit_19480_${QMS_LENDING_POOL_ADDRESS.toLowerCase()}_${signerAddress.toLowerCase()}`,
     depositTx.hash
   );
 
@@ -1587,7 +1666,11 @@ console.log("Deposit transaction hash:", depositTx.hash);
 let depositReceipt;
 
 try {
-  depositReceipt = await depositTx.wait();
+  setTransactionStatus("pending_confirmation");
+  setTransactionError("Submitted. Waiting for block inclusion.");
+  depositReceipt = await waitForQMSFinality(depositTx.hash, () => {
+    setTransactionError("Included in a block. Awaiting QMS finality.");
+  });
 } catch (waitError: unknown) {
   console.error(
     "Unable to confirm Deposit Collateral receipt:",
@@ -1607,7 +1690,7 @@ if (!depositReceipt) {
   setTransactionStatus("pending_confirmation");
 
   setTransactionError(
-    "Deposit transaction has not been confirmed yet. Check the transaction hash before trying again."
+    "Deposit finality has not been verified yet. Check the transaction hash before trying again."
   );
 
   return;
@@ -1621,7 +1704,7 @@ if (depositReceipt.status !== 1) {
 
 try {
   localStorage.removeItem(
-    `qms_pending_deposit_19480_${signerAddress.toLowerCase()}`
+    `qms_pending_deposit_19480_${QMS_LENDING_POOL_ADDRESS.toLowerCase()}_${signerAddress.toLowerCase()}`
   );
 
   console.log("Confirmed Deposit transaction removed from pending storage.");
@@ -1633,7 +1716,9 @@ try {
 }
 
 
-setTransactionStatus("success");
+setTransactionError(null);
+    setTransactionStatus("success");
+    setAmount("");
 
 console.log("Deposit Collateral confirmed successfully.");
 
@@ -1665,27 +1750,7 @@ try {
   
   } catch (error: unknown) {
     
-const walletError = error as {
-  code?: number | string;
-  message?: string;
-  info?: {
-    error?: {
-      code?: number | string;
-    };
-  };
-};
-
-const isUserRejected =
-  walletError?.code === 4001 ||
-  walletError?.code === "ACTION_REJECTED" ||
-  walletError?.info?.error?.code === 4001;
-
-const errorMessage = isUserRejected
-  ? "Transaction cancelled. You rejected the request in OKX Wallet."
-  : error instanceof Error
-    ? error.message
-    : "An unexpected error occurred.";
-
+const errorMessage = friendlyError(error);
 
     setTransactionStatus("error");
     setTransactionError(errorMessage);
@@ -1773,8 +1838,19 @@ const handleMarketTransaction = async () => {
       if (allowance < rawAmount) {
         setTransactionStatus("approving");
         // Approve only the requested amount, never an unlimited allowance.
+        await guardNonce(injected, signerAddress, `Approve for ${action}`);
         const approvalTx = await erc20.approve(QMS_LENDING_POOL_ADDRESS, rawAmount);
-        const approvalReceipt = await approvalTx.wait();
+        setTransactionHash(approvalTx.hash);
+        setTransactionStatus("pending_confirmation");
+        setTransactionError("Approval submitted. Waiting for QMS finality.");
+        const approvalReceipt = await waitForQMSFinality(approvalTx.hash, () => {
+          setTransactionError("Approval included in a block. Awaiting finality.");
+        });
+        if (!approvalReceipt) {
+          setTransactionError("Approval finality not verified. Check Explorer before continuing.");
+          return;
+        }
+        setTransactionError(null);
         if (!approvalReceipt || approvalReceipt.status !== 1) {
           throw new Error("Token approval failed.");
         }
@@ -1790,13 +1866,21 @@ const handleMarketTransaction = async () => {
     // Reverts before a real transaction if the contract rejects this action.
     await pool[method].staticCall(token.address, rawAmount);
     setTransactionStatus("depositing");
+    await guardNonce(injected, signerAddress, action);
     const tx = await pool[method](token.address, rawAmount);
     submittedHash = tx.hash;
     setTransactionHash(tx.hash);
     setTransactionStatus("pending_confirmation");
-    const receipt = await tx.wait();
-    if (!receipt) throw new Error("Transaction submitted but confirmation is not available yet.");
-    if (receipt.status !== 1) throw new Error("Transaction reverted on-chain.");
+    setTransactionError("Submitted. Waiting for block inclusion.");
+    const receipt = await waitForQMSFinality(tx.hash, () => {
+      setTransactionError("Included in a block. Awaiting QMS finality.");
+    });
+    if (!receipt) throw new Error("Transaction submitted but finality is not available yet.");
+    if (receipt.status !== 1) {
+      submittedHash = null;
+      throw new Error("Finalized transaction reverted on-chain.");
+    }
+    setTransactionError(null);
     setTransactionStatus("success");
     setAmount("");
     await Promise.allSettled([
@@ -1804,11 +1888,7 @@ const handleMarketTransaction = async () => {
       Promise.resolve(refreshLendingPool()),
     ]);
   } catch (err: unknown) {
-    const walletError = err as { code?: number | string; info?: { error?: { code?: number | string } } };
-    const rejected = walletError.code === 4001 || walletError.code === "ACTION_REJECTED" ||
-      walletError.info?.error?.code === 4001;
-    const message = rejected ? "Transaction cancelled in OKX Wallet." :
-      err instanceof Error ? err.message : "Transaction failed.";
+    const message = friendlyError(err);
     if (submittedHash) {
       // A known hash may be pending or reverted; verify it on Explorer before retrying.
       setTransactionStatus("pending_confirmation");
@@ -1915,7 +1995,7 @@ if (
                 setTransactionHash(null);
               }}>×</button>
           )}
-          <strong>{transactionStatus === "success" ? "✓ Transaction successful" :
+          <strong>{transactionStatus === "success" ? "✓ Transaction finalized" :
             transactionStatus === "error" ? "✕ Transaction failed" : "Transaction pending"}</strong>
           {transactionStatus === "error" && <span>{
             transactionError?.toLowerCase().includes("reject") || transactionError?.toLowerCase().includes("cancel")
@@ -2170,12 +2250,12 @@ transactionStatus === "depositing" ||
 : transactionStatus === "depositing"
   ? "Depositing..."
   : transactionStatus === "pending_confirmation"
-    ? "Pending Confirmation..."
+    ? "Awaiting Finality..."
     : "Deposit Collateral"
 
     : transactionStatus === "approving" ? "Approving..."
       : transactionStatus === "depositing" ? `${activeAction}...`
-      : transactionStatus === "pending_confirmation" ? "Pending Confirmation..."
+      : transactionStatus === "pending_confirmation" ? "Awaiting Finality..."
       : activeAction}
 </button>
 

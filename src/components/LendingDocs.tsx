@@ -1482,13 +1482,13 @@ export default function LendingDocs() {
     <div className="docs-notice-box">
       <strong>LendingPool V2 Address</strong>
       <p style={{ overflowWrap: "anywhere" }}>
-        0x061755777B6Af7FDd6458340a6bB2d81848c92f8
+        0x04C5c8EeFd72245033a0857b92aDc77D228cafC1
       </p>
     </div>
 
     <a
       className="docs-external-link"
-      href="https://testnet.qmsscan.io/address/0x061755777B6Af7FDd6458340a6bB2d81848c92f8"
+      href="https://testnet.qmsscan.io/address/0x04C5c8EeFd72245033a0857b92aDc77D228cafC1"
       target="_blank"
       rel="noopener noreferrer"
     >
@@ -1507,13 +1507,13 @@ export default function LendingDocs() {
     <div className="docs-notice-box">
       <strong>Oracle V2 Address</strong>
       <p style={{ overflowWrap: "anywhere" }}>
-        0xBF6BE5722e243f55185135F51192F44Ac39Eb3f2
+        0x7359A63e90939B6103aa1F9f3395Ed94862b6192
       </p>
     </div>
 
     <a
       className="docs-external-link"
-      href="https://testnet.qmsscan.io/address/0xBF6BE5722e243f55185135F51192F44Ac39Eb3f2"
+      href="https://testnet.qmsscan.io/address/0x7359A63e90939B6103aa1F9f3395Ed94862b6192"
       target="_blank"
       rel="noopener noreferrer"
     >

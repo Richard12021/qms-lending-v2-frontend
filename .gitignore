@@ -31,3 +31,7 @@ dist-ssr
 # Sensitive keys
 *.pem
 *.key
+
+# Local development backups
+*.backup.txt
+*.pre-*.txt

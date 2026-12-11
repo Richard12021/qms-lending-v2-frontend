@@ -3,7 +3,7 @@ import { Contract, Interface, JsonRpcProvider, type Log } from "ethers";
 import { QMS_LENDING_POOL_ADDRESS, QMS_LENDING_POOL_CHAIN_ID } from "../contracts/lendingPoolConfig";
 import { QMS_TOKENS } from "./useQMSWallet";
 
-const DEPLOYMENT_BLOCK = 266707;
+const DEPLOYMENT_BLOCK = 94571;
 const EVENT_ABI = [
   "event Supplied(address indexed user,address indexed token,uint256 amount)",
   "event Withdrawn(address indexed user,address indexed token,uint256 amount)",
@@ -34,15 +34,57 @@ export function useProtocolAnalytics(enabled = true) {
       setLoading(true); setError(null);
       try {
         const url = import.meta.env.DEV ? "https://rpc.testnet.qms.finance" : new URL("/api/rpc", window.location.origin).href;
-        const provider = new JsonRpcProvider(url, QMS_LENDING_POOL_CHAIN_ID);
-        const latest = await provider.getBlockNumber();
-        const logs: Log[] = [];
-        // Small ranges reduce the chance of RPC log-query limits. Fail closed: never show partial counts.
-        for (let from = DEPLOYMENT_BLOCK; from <= latest; from += 500) {
-          const to = Math.min(from + 499, latest);
-          const batch = await provider.getLogs({ address: QMS_LENDING_POOL_ADDRESS, fromBlock: from, toBlock: to, topics: [topics] });
-          logs.push(...batch);
-        }
+
+const provider = new JsonRpcProvider(
+  url,
+  QMS_LENDING_POOL_CHAIN_ID,
+  {
+    batchMaxCount: 1,
+    cacheTimeout: -1,
+  }
+);
+
+
+        const finalizedBlock = await provider.getBlock("finalized");
+
+        if (!finalizedBlock) {
+        throw new Error("QMS finalized block unavailable");
+     }
+
+       const latest = finalizedBlock.number;
+
+
+const logs: Log[] = [];
+const BLOCK_BATCH_SIZE = 100;
+
+for (
+  let from = DEPLOYMENT_BLOCK;
+  from <= latest;
+  from += BLOCK_BATCH_SIZE
+) {
+  if (cancelled) return;
+
+  const to = Math.min(
+    from + BLOCK_BATCH_SIZE - 1,
+    latest
+  );
+
+  const batch = await provider.getLogs({
+    address: QMS_LENDING_POOL_ADDRESS,
+    fromBlock: from,
+    toBlock: to,
+    topics: [topics],
+  });
+
+  logs.push(...batch);
+
+  console.log(
+    `[QMS Analytics] Scanned blocks ${from}-${to}. Events: ${batch.length}`
+  );
+
+  await new Promise(resolve => setTimeout(resolve, 150));
+}
+
         const blockTimes = new Map<number, number>();
         const blocks = [...new Set(logs.map(l => l.blockNumber))];
         for (const number of blocks) {
@@ -91,18 +133,35 @@ export function useProtocolAnalytics(enabled = true) {
           let active = false;
           for (const token of QMS_TOKENS) {
             const [supplied, collateral, borrowed] = await Promise.all([
-              contract.suppliedBalances(user, token.address) as Promise<bigint>,
-              contract.collateralBalances(user, token.address) as Promise<bigint>,
-              contract.debtBalances(user, token.address) as Promise<bigint>,
+
+contract.suppliedBalances(user, token.address, {
+  blockTag: latest,
+}) as Promise<bigint>,
+
+contract.collateralBalances(user, token.address, {
+  blockTag: latest,
+}) as Promise<bigint>,
+
+contract.debtBalances(user, token.address, {
+  blockTag: latest,
+}) as Promise<bigint>,
+
             ]);
             if (supplied > 0n || collateral > 0n || borrowed > 0n) { active = true; break; }
           }
           if (active) activePositions++;
         }
         if (!cancelled) setData({ totalUsers: participants.size, activePositions, newToday: first.get(today) ?? 0, growth, indexedBlock: latest });
-      } catch (e) {
-        if (!cancelled) { setError(e instanceof Error ? e.message : String(e)); setData(null); }
-      } finally { if (!cancelled) setLoading(false); }
+
+} catch (e) {
+  console.error("[QMS Analytics] Indexing failed:", e);
+
+  if (!cancelled) {
+    setError(e instanceof Error ? e.message : String(e));
+    setData(null);
+  }
+}
+ finally { if (!cancelled) setLoading(false); }
     };
     void run();
     return () => { cancelled = true; };
