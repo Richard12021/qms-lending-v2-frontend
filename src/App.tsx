@@ -22,6 +22,8 @@ import { BrowserProvider, Contract, Interface, JsonRpcProvider, parseUnits } fro
 import {
   useQMSWallet,
   QMS_TOKENS,
+  type WalletProvider,
+  type WalletKind,
 } from "./hooks/useQMSWallet";
 
 import type { ReactNode } from "react";
@@ -141,7 +143,8 @@ const {
   error,
   isConnected,
   isQMSNetwork,
-  connectWallet,
+  connectWallet: connectSelectedWallet,
+  walletKind, walletProvider,
     disconnectWallet,
   switchToQMS,
    tokenBalances,
@@ -177,6 +180,12 @@ useEffect(() => {
   lendingPool.error,
 ]);
 
+const [walletPickerOpen, setWalletPickerOpen] = useState(false);
+const connectWallet = () => setWalletPickerOpen(true);
+const chooseWallet = async (kind: WalletKind) => {
+  setWalletPickerOpen(false);
+  await connectSelectedWallet(kind);
+};
 const [walletMenuOpen, setWalletMenuOpen] = useState(false);
 const walletMenuRef = useRef<HTMLDivElement>(null);
 
@@ -277,6 +286,17 @@ const handleDisconnect = () => {
 
   return (
     <div className={`app ${theme === "light" ? "light-theme" : "dark-theme"}`}>
+      {walletPickerOpen && (
+        <div style={{position:"fixed", inset:0, zIndex:9999, background:"rgba(0,0,0,.65)", display:"grid", placeItems:"center", padding:16}} onClick={() => setWalletPickerOpen(false)}>
+          <section role="dialog" aria-modal="true" aria-label="Connect Wallet" className="stat-card" style={{width:"100%", maxWidth:380, background:theme === "dark" ? "#171421" : "#fff", padding:24}} onClick={e => e.stopPropagation()} onKeyDown={e => {if(e.key === "Escape") setWalletPickerOpen(false);}}>
+            <div style={{display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:16}}><h2>Connect Wallet</h2><button autoFocus type="button" className="text-button" onClick={() => setWalletPickerOpen(false)} aria-label="Close">✕</button></div>
+            {([ ["metamask", "MetaMask"], ["okx", "OKX Wallet"] ] as const).map(([kind, name]) => (
+              <button key={kind} type="button" className="connect-btn" disabled={connecting} onClick={() => void chooseWallet(kind)} style={{width:"100%", display:"flex", alignItems:"center", gap:12, marginBottom:12, padding:12, justifyContent:"flex-start"}}><img src={`/wallets/${kind}.webp`} alt="" style={{width:44,height:44,borderRadius:9}} />{name}</button>
+            ))}
+            <small>QMS Testnet · Chain ID 19480</small>
+          </section>
+        </div>
+      )}
       <aside className={`sidebar ${sidebarOpen ? "open" : ""}`}>
         <div className="brand">
           <img src="/qms-logo.jpg" alt="QMS Logo" />
@@ -461,7 +481,7 @@ const handleDisconnect = () => {
       onClick={() => setWalletMenuOpen(!walletMenuOpen)}
       aria-expanded={walletMenuOpen}
     >
-      <Wallet size={17} />
+      {walletKind ? <img src={`/wallets/${walletKind}.webp`} alt={walletKind} style={{width:20,height:20,borderRadius:4}} /> : <Wallet size={17} />}
       {`${address.slice(0, 6)}...${address.slice(-4)}`}
       <ChevronDown size={15} />
     </button>
@@ -668,6 +688,8 @@ const handleDisconnect = () => {
               
 
 <MarketTable
+  key={`${walletKind}:${address}:${isQMSNetwork}`}
+  walletProvider={walletProvider}
   address={address}
   tokenBalances={tokenBalances}
   isConnected={isConnected}
@@ -733,6 +755,8 @@ refreshLendingPool={lendingPool.refresh}
               
 
 <MarketTable
+  key={`${walletKind}:${address}:${isQMSNetwork}`}
+  walletProvider={walletProvider}
   address={address}
   tokenBalances={tokenBalances}
   isConnected={isConnected}
@@ -903,6 +927,7 @@ type MarketAction =
 
 
 function MarketTable({
+  walletProvider,
   address,
   tokenBalances,
   isConnected,
@@ -914,6 +939,7 @@ function MarketTable({
 }: {
 
   
+  walletProvider: WalletProvider | null;
   address: string | null;
   tokenBalances: Record<string, string>;
   isConnected: boolean;
@@ -956,6 +982,19 @@ const [transactionHash, setTransactionHash] =
   useState<string | null>(null);
 
 
+// Automatically dismiss finalized transaction notifications after 3 seconds.
+useEffect(() => {
+  if (transactionStatus !== "success") return;
+
+  const timer = window.setTimeout(() => {
+    setTransactionStatus("idle");
+    setTransactionError(null);
+    setTransactionHash(null);
+  }, 3000);
+
+  return () => window.clearTimeout(timer);
+}, [transactionStatus, transactionHash]);
+
 const depositInProgressRef = useRef(false);
 
 // Check immediately before each signature, including after approval finality.
@@ -966,7 +1005,7 @@ const guardNonce = async (wallet: Parameters<typeof checkQMSNonce>[0], account: 
   }
   if (result.mismatch) {
     const proceed = window.confirm(
-      `Wallet Nonce Mismatch — ${operation}\n\nWallet pending nonce: ${result.walletNonce}\nRecommended nonce: ${result.recommendedNonce}\n\nOKX may use outdated Testnet 1 data. In the wallet confirmation window, verify the nonce and manually enter the current recommended value if necessary. Cancel if you cannot edit it or if the recommendation has changed.\n\nContinue to wallet?`
+      `Wallet Nonce Mismatch — ${operation}\n\nWallet pending nonce: ${result.walletNonce}\nRecommended nonce: ${result.recommendedNonce}\n\nYour wallet may use outdated nonce data. In the wallet confirmation window, verify the nonce and manually enter the current recommended value if necessary. Cancel if you cannot edit it or if the recommendation has changed.\n\nContinue to wallet?`
     );
     if (!proceed) throw new Error("QMS_NONCE_CANCELLED");
   }
@@ -1227,14 +1266,14 @@ const checkPendingDepositReceipt = async (
   walletAddress: string
 ): Promise<"success" | "failed" | "pending"> => {
 
-  const okxProvider =
-    window.okxwallet?.ethereum ?? window.okxwallet;
+  const selectedProvider =
+    walletProvider;
 
-  if (!okxProvider) {
-    throw new Error("OKX Wallet provider not found.");
+  if (!selectedProvider) {
+    throw new Error("Wallet provider not found.");
   }
 
-  const provider = new BrowserProvider(okxProvider);
+  const provider = new BrowserProvider(selectedProvider);
 
   const network = await provider.getNetwork();
 
@@ -1360,7 +1399,7 @@ setTransactionHash(null);
 
 try {
   if (!isConnected || !address) {
-    console.warn("Please connect your OKX Wallet.");
+    console.warn("Please connect your wallet.");
     return;
   }
 
@@ -1453,14 +1492,14 @@ if (amountInWei <= 0n) {
 console.log("Deposit amount (smallest units):", amountInWei.toString());
 
 
-const okxProvider = window.okxwallet?.ethereum ?? window.okxwallet;
+const selectedProvider = walletProvider;
 
-if (!okxProvider) {
-  console.warn("OKX Wallet provider not found.");
+if (!selectedProvider) {
+  console.warn("Wallet provider not found.");
   return;
 }
 
-const provider = new BrowserProvider(okxProvider);
+const provider = new BrowserProvider(selectedProvider);
 
 const network = await provider.getNetwork();
 
@@ -1469,7 +1508,7 @@ if (network.chainId !== 19480n) {
   return;
 }
 
-console.log("OKX Wallet provider connected.");
+console.log("Wallet provider connected.");
 console.log("Connected chain ID:", network.chainId.toString());
 
 
@@ -1571,7 +1610,7 @@ if (needsApproval) {
 
   console.log("Requesting ERC-20 approval...");
 
-  await guardNonce(okxProvider, signerAddress, "Approve collateral");
+  await guardNonce(selectedProvider, signerAddress, "Approve collateral");
   const approveTx = await tokenContractWithSigner.approve(
     QMS_LENDING_POOL_ADDRESS,
     amountInWei
@@ -1637,7 +1676,7 @@ setTransactionStatus("depositing");
 
 console.log("Preparing Deposit Collateral transaction...");
 
-await guardNonce(okxProvider, signerAddress, "Deposit Collateral");
+await guardNonce(selectedProvider, signerAddress, "Deposit Collateral");
 const depositTx = await lendingPoolWithSigner.depositCollateral(
   tokenAddress,
   amountInWei
@@ -1779,7 +1818,7 @@ const handleMarketTransaction = async () => {
   let submittedHash: string | null = null;
   try {
     if (!isConnected || !isQMSNetwork || !address || !selectedAsset) {
-      throw new Error("Connect OKX Wallet on QMS Testnet first.");
+      throw new Error("Connect your wallet on QMS Testnet first.");
     }
     const token = QMS_TOKENS.find((item) => item.symbol === selectedAsset);
     if (!token) throw new Error("Unknown market token.");
@@ -1789,8 +1828,8 @@ const handleMarketTransaction = async () => {
     const rawAmount = parseUnits(amount.trim(), token.decimals);
     if (rawAmount <= 0n) throw new Error("Amount must be greater than zero.");
 
-    const injected = window.okxwallet?.ethereum ?? window.okxwallet;
-    if (!injected) throw new Error("OKX Wallet not detected.");
+    const injected = walletProvider;
+    if (!injected) throw new Error("Selected wallet not connected.");
     const provider = new BrowserProvider(injected);
     const network = await provider.getNetwork();
     if (network.chainId !== 19480n) throw new Error("Switch to QMS Testnet.");
@@ -2264,7 +2303,7 @@ transactionStatus === "depositing" ||
 <p className="market-modal-notice">
   {activeAction === "Deposit Collateral"
     ? "Deposit Collateral is enabled on QMS Testnet. Please verify the token, amount, and wallet network before confirming any transaction."
-    : "QMS Testnet transaction. Review token, amount and network before confirming in OKX Wallet."}
+    : "QMS Testnet transaction. Review token, amount and network before confirming in your wallet."}
 </p>
 
           </div>

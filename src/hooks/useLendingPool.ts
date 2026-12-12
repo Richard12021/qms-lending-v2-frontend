@@ -1,6 +1,6 @@
 import { QMS_TOKENS } from "./useQMSWallet";
 import { useCallback, useEffect, useState } from "react";
-import { BrowserProvider, Contract, JsonRpcProvider, formatUnits } from "ethers";
+import { Contract, JsonRpcProvider, formatUnits } from "ethers";
 
 import { QMS_LENDING_POOL_ABI } from "../contracts/QMSLendingPool";
 import {
@@ -64,31 +64,6 @@ const EMPTY_DATA: LendingPoolData = {
   protocolTokenTotals: [],
 };
 
-
-interface EthereumProvider {
-  request: (args: {
-    method: string;
-    params?: unknown[];
-  }) => Promise<unknown>;
-}
-
-type OKXWindow = Window & {
-  okxwallet?: {
-    ethereum?: EthereumProvider;
-    request?: EthereumProvider["request"];
-  };
-};
-
-function getOKXProvider(): EthereumProvider | null {
-  const okx = (window as OKXWindow).okxwallet;
-  const provider = okx?.ethereum ?? okx;
-
-  if (!provider || typeof provider.request !== "function") {
-    return null;
-  }
-
-  return provider as EthereumProvider;
-}
 
 export function useLendingPool(
   address: string | null,
@@ -190,12 +165,6 @@ const provider = new JsonRpcProvider(
         setStatus(incomplete ? "partial" : "ready");
         setError(incomplete ? userFacingError(readErrors.join(" | ")) : null);
         return;
-      }
-      const wallet = getOKXProvider();
-      if (!wallet) throw new Error("OKX Wallet provider not found");
-      const walletProvider = new BrowserProvider(wallet);
-      if (Number((await walletProvider.getNetwork()).chainId) !== QMS_LENDING_POOL_CHAIN_ID) {
-        setData({ ...EMPTY_DATA, ...publicData }); setStatus("wrong-network"); return;
       }
       const positions: LendingTokenPositions = {};
       let mySupplied = 0n;

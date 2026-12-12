@@ -18,19 +18,34 @@ export const ERC20_BALANCE_ABI = [
   "function balanceOf(address owner) view returns (uint256)",
 ];
 
-type WalletProvider = {
+export type WalletProvider = {
   request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
   on?: (event: string, listener: (...args: unknown[]) => void) => void;
   removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
 };
 
-declare global {
-  interface Window {
-    okxwallet?: WalletProvider & { ethereum?: WalletProvider };
-  }
+export type WalletKind = "metamask" | "okx";
+type Injected = WalletProvider & { isMetaMask?: boolean; isOkxWallet?: boolean; isOKExWallet?: boolean; providers?: Injected[]; ethereum?: Injected };
+const announced = new Map<WalletKind, WalletProvider>();
+window.addEventListener("eip6963:announceProvider", (event) => {
+  const detail = (event as CustomEvent<{info: {rdns: string}; provider: WalletProvider}>).detail;
+  if (!detail?.provider || typeof detail.provider.request !== "function") return;
+  if (detail.info?.rdns === "io.metamask") announced.set("metamask", detail.provider);
+  if (detail.info?.rdns === "com.okx.wallet") announced.set("okx", detail.provider);
+});
+window.dispatchEvent(new Event("eip6963:requestProvider"));
+function detectWallet(kind: WalletKind): WalletProvider | undefined {
+  const win = window as unknown as {ethereum?: Injected; okxwallet?: Injected};
+  const okx = win.okxwallet?.ethereum ?? win.okxwallet;
+  if (kind === "okx") return announced.get(kind) ?? okx;
+  const candidates = win.ethereum?.providers ?? (win.ethereum ? [win.ethereum] : []);
+  return announced.get(kind) ?? candidates.find(p => p.isMetaMask && p !== okx && !p.isOkxWallet && !p.isOKExWallet);
 }
 
 export function useQMSWallet() {
+  const [walletKind, setWalletKind] = useState<WalletKind | null>(null);
+  const [walletProvider, setWalletProvider] = useState<WalletProvider | null>(null);
+  const selectedRef = useRef<WalletProvider | null>(null);
   const [address, setAddress] = useState("");
   const [balance, setBalance] = useState("0");
   const [chainId, setChainId] = useState<number | null>(null);
@@ -46,10 +61,10 @@ export function useQMSWallet() {
   const requestVersionRef = useRef(0);
 
   const getWallet = useCallback((): WalletProvider => {
-    const wallet = window.okxwallet?.ethereum ?? window.okxwallet;
+    const wallet = selectedRef.current;
     if (!wallet) {
       throw new Error(
-        "OKX Wallet not detected. Please install or unlock OKX Wallet."
+        "Connect your selected wallet first."
       );
     }
     return wallet;
@@ -119,7 +134,7 @@ export function useQMSWallet() {
   const refreshWallet = useCallback(async () => {
     if (disconnectedRef.current) return;
     const version = ++requestVersionRef.current;
-    const wallet = window.okxwallet?.ethereum ?? window.okxwallet;
+    const wallet = selectedRef.current;
     if (!wallet) return;
 
     const [accountsValue, chainValue] = await Promise.all([
@@ -169,21 +184,27 @@ export function useQMSWallet() {
     }
   }, [clearBalances, refreshTokenBalances]);
 
-  const connectWallet = useCallback(async () => {
+  const connectWallet = useCallback(async (kind: WalletKind) => {
     setConnecting(true);
     setError("");
     try {
-      const wallet = getWallet();
+      const wallet = detectWallet(kind);
+      if (!wallet) throw new Error(`${kind === "metamask" ? "MetaMask" : "OKX Wallet"} not detected. Install or unlock the extension.`);
       await wallet.request({ method: "eth_requestAccounts" });
+      ++requestVersionRef.current;
+      selectedRef.current = wallet;
+      setWalletProvider(wallet);
+      setWalletKind(kind);
+      sessionStorage.setItem("qms-wallet-kind", kind);
       disconnectedRef.current = false;
       sessionStorage.removeItem("qms-wallet-disconnected");
       await refreshWallet();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to connect OKX Wallet");
+      setError(err instanceof Error ? err.message : "Failed to connect wallet");
     } finally {
       setConnecting(false);
     }
-  }, [getWallet, refreshWallet]);
+  }, [refreshWallet]);
 
   const switchToQMS = useCallback(async () => {
     setError("");
@@ -216,6 +237,10 @@ export function useQMSWallet() {
 
   const disconnectWallet = useCallback(() => {
     disconnectedRef.current = true;
+    selectedRef.current = null;
+    setWalletProvider(null);
+    setWalletKind(null);
+    sessionStorage.removeItem("qms-wallet-kind");
     ++requestVersionRef.current;
     sessionStorage.setItem("qms-wallet-disconnected", "true");
     setAddress("");
@@ -225,7 +250,24 @@ export function useQMSWallet() {
   }, [clearBalances]);
 
   useEffect(() => {
-    const wallet = window.okxwallet?.ethereum ?? window.okxwallet;
+    const kind = sessionStorage.getItem("qms-wallet-kind");
+    if (disconnectedRef.current || (kind !== "metamask" && kind !== "okx")) return;
+    const restore = () => {
+      if (selectedRef.current || disconnectedRef.current) return;
+      const wallet = detectWallet(kind);
+      if (!wallet) return;
+      selectedRef.current = wallet;
+      setWalletProvider(wallet);
+      setWalletKind(kind);
+    };
+    restore();
+    window.addEventListener("eip6963:announceProvider", restore);
+    window.dispatchEvent(new Event("eip6963:requestProvider"));
+    return () => window.removeEventListener("eip6963:announceProvider", restore);
+  }, []);
+
+  useEffect(() => {
+    const wallet = walletProvider;
     if (!wallet) return;
 
     const safeRefresh = () => {
@@ -233,6 +275,7 @@ export function useQMSWallet() {
     };
 
     const onAccountsChanged = () => {
+      setAddress("");
       ++requestVersionRef.current;
       clearBalances();
       if (!disconnectedRef.current) safeRefresh();
@@ -257,9 +300,10 @@ export function useQMSWallet() {
       window.clearInterval(interval);
       ++requestVersionRef.current;
     };
-  }, [clearBalances, refreshWallet]);
+  }, [clearBalances, refreshWallet, walletProvider]);
 
   return {
+    walletKind, walletProvider,
     address,
     balance,
     chainId,
